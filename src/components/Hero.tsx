@@ -57,7 +57,7 @@ function getHeroMetric(risk: RiskResult | null): HeroMetric {
 
   if (inside) {
     return {
-      value: 'INSIDE BAND',
+      value: 'LIQ IN RANGE',
       tone: 'text-risk',
       label: `${formatAbsPct(distance)} inside the ${risk.dangerousEdgeSide === 'FLOOR' ? 'floor' : 'ceiling'}`,
       detail: 'An off-hours oracle reset can reach this liquidation price.',
