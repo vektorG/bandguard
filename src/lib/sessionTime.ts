@@ -1,4 +1,9 @@
-import type { MarketProfile, SessionProfile } from './config'
+import {
+  US_MARKET_EARLY_CLOSE_ET,
+  US_MARKET_HOLIDAYS_ET,
+  type MarketProfile,
+  type SessionProfile,
+} from './config'
 
 export const ET_TIME_ZONE = 'America/New_York'
 
@@ -20,6 +25,8 @@ export interface SessionStatus {
   countdownLabel: 'Closes in' | 'Reopens in'
   /** HH:MM:SS; hours are not wrapped at 24. */
   countdown: string
+  /** True when the current ET date is a full-day US market holiday. */
+  isHoliday: boolean
 }
 
 interface EtParts {
@@ -170,12 +177,160 @@ export function formatEtShort(timestampMs: number): string {
   return `${etShortFormatter.format(new Date(timestampMs))} ET`
 }
 
+const US_MARKET_HOLIDAY_SET = new Set(US_MARKET_HOLIDAYS_ET)
+
+function padTwo(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function dateKey(date: CivilDate): string {
+  return `${date.year}-${padTwo(date.month)}-${padTwo(date.day)}`
+}
+
+function isHolidayDate(date: CivilDate): boolean {
+  return US_MARKET_HOLIDAY_SET.has(dateKey(date))
+}
+
+function weekdayOf(date: CivilDate): number {
+  return new Date(Date.UTC(date.year, date.month - 1, date.day)).getUTCDay()
+}
+
+function getEarlyCloseSeconds(date: CivilDate): number | null {
+  const raw = US_MARKET_EARLY_CLOSE_ET[dateKey(date)]
+  if (raw === undefined) return null
+  const match = /^(\d{1,2}):(\d{2})$/.exec(raw.trim())
+  if (!match) return null
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (hour > 23 || minute > 59) return null
+  return hour * 3600 + minute * 60
+}
+
+function atEtSeconds(date: CivilDate, secondsOfDay: number): number {
+  const dayOffset = Math.floor(secondsOfDay / 86400)
+  const remainder = secondsOfDay - dayOffset * 86400
+  const shifted = addDays(date, dayOffset)
+  return atEtTime(shifted, Math.floor(remainder / 3600), Math.floor((remainder % 3600) / 60))
+}
+
+interface DayInterval {
+  startSeconds: number
+  endSeconds: number
+}
+
+// ---------------------------------------------------------------------------
+// US_EQUITY: Sun 20:05 ET -> Fri 20:00 ET, continuous through the week.
+// Full-day holidays are removed; early closes end that date at the cutoff.
+// ---------------------------------------------------------------------------
+
+function hasEquityEveningSession(date: CivilDate): boolean {
+  const weekday = weekdayOf(date)
+  if (weekday === 6 || weekday === 5) return false
+  if (isHolidayDate(date) || isHolidayDate(addDays(date, 1))) return false
+  return getEarlyCloseSeconds(date) === null
+}
+
+function getEquityDayIntervals(date: CivilDate): DayInterval[] {
+  const weekday = weekdayOf(date)
+  if (weekday === 6 || isHolidayDate(date)) return []
+
+  const earlyClose = getEarlyCloseSeconds(date)
+  const intervals: DayInterval[] = []
+
+  // Sunday opens the weekly session at 20:05; Mon-Thu reopen at 20:05 after a gap.
+  if (weekday <= 4 && hasEquityEveningSession(date)) {
+    intervals.push({ startSeconds: 20 * 3600 + 5 * 60, endSeconds: 24 * 3600 })
+  }
+
+  if (weekday >= 1) {
+    // Daytime continues from the prior evening session. Friday (or the eve of a
+    // holiday) closes at 20:00 unless an earlier cutoff is configured.
+    const previousDate = addDays(date, -1)
+    if (hasEquityEveningSession(previousDate)) {
+      const nextDayIsHoliday = isHolidayDate(addDays(date, 1))
+      const defaultClose = weekday === 5 || nextDayIsHoliday ? 20 * 3600 : 24 * 3600
+      const endSeconds = earlyClose ?? defaultClose
+      if (endSeconds > 0) intervals.push({ startSeconds: 0, endSeconds })
+    }
+  }
+
+  return intervals
+}
+
+// ---------------------------------------------------------------------------
+// US_INDEX: Sun 18:00 ET -> Fri 17:00 ET, with a daily 17:00-18:00 ET window.
+// ---------------------------------------------------------------------------
+
+function hasIndexEveningSession(date: CivilDate): boolean {
+  const weekday = weekdayOf(date)
+  if (weekday === 5 || weekday === 6) return false
+  if (isHolidayDate(date) || isHolidayDate(addDays(date, 1))) return false
+  return getEarlyCloseSeconds(date) === null
+}
+
+function getIndexDayIntervals(date: CivilDate): DayInterval[] {
+  const weekday = weekdayOf(date)
+  if (weekday === 6 || isHolidayDate(date)) return []
+
+  const earlyClose = getEarlyCloseSeconds(date)
+  const closeSeconds = earlyClose ?? 17 * 3600
+  const intervals: DayInterval[] = []
+
+  // Sunday opens the weekly session at 18:00; Mon-Thu reopen at 18:00 after a gap.
+  if (weekday <= 4 && hasIndexEveningSession(date)) {
+    intervals.push({ startSeconds: 18 * 3600, endSeconds: 24 * 3600 })
+  }
+
+  // Daytime continues from the prior evening session into the 17:00 close.
+  if (weekday >= 1 && hasIndexEveningSession(addDays(date, -1))) {
+    intervals.push({ startSeconds: 0, endSeconds: closeSeconds })
+  }
+
+  return intervals
+}
+
+interface ActiveRun {
+  startMs: number
+  endMs: number
+}
+
+function buildActiveRuns(profile: SessionProfile, nowMs: number): ActiveRun[] {
+  const parts = getEtParts(nowMs)
+  const today: CivilDate = { year: parts.year, month: parts.month, day: parts.day }
+  const rawIntervals: ActiveRun[] = []
+
+  for (let offset = -14; offset <= 30; offset += 1) {
+    const date = addDays(today, offset)
+    const dayIntervals =
+      profile === 'US_INDEX' ? getIndexDayIntervals(date) : getEquityDayIntervals(date)
+    for (const interval of dayIntervals) {
+      rawIntervals.push({
+        startMs: atEtSeconds(date, interval.startSeconds),
+        endMs: atEtSeconds(date, interval.endSeconds),
+      })
+    }
+  }
+
+  rawIntervals.sort((a, b) => a.startMs - b.startMs)
+  const runs: ActiveRun[] = []
+  for (const interval of rawIntervals) {
+    const previous = runs[runs.length - 1]
+    if (previous && interval.startMs <= previous.endMs) {
+      previous.endMs = Math.max(previous.endMs, interval.endMs)
+    } else {
+      runs.push({ ...interval })
+    }
+  }
+  return runs
+}
+
 function makeStatus(
   profile: SessionProfile,
   status: SessionStatusKind,
   targetMs: number,
   lastExternalCloseMs: number,
   nowMs: number,
+  isHoliday: boolean,
 ): SessionStatus {
   const isLive = status === 'EXTERNAL_LIVE'
   return {
@@ -187,122 +342,38 @@ function makeStatus(
     targetMs,
     countdownLabel: isLive ? 'Closes in' : 'Reopens in',
     countdown: formatCountdown(targetMs, nowMs),
+    isHoliday,
   }
 }
 
-// ---------------------------------------------------------------------------
-// US_EQUITY: Sun 20:05 ET -> Fri 20:00 ET, continuous through the week.
-// ---------------------------------------------------------------------------
-
-function getEquitySessionStatus(nowMs: number, parts: EtParts): SessionStatus {
+function getProfileSessionStatus(
+  profile: SessionProfile,
+  nowMs: number,
+  parts: EtParts,
+): SessionStatus {
   const today: CivilDate = { year: parts.year, month: parts.month, day: parts.day }
-  const { weekday } = parts
-  const secondsOfDay = parts.hour * 3600 + parts.minute * 60 + parts.second + parts.millisecond / 1000
-  const openSeconds = 20 * 3600 + 5 * 60 // 20:05
-  const closeSeconds = 20 * 3600 // 20:00
+  const isHoliday = isHolidayDate(today)
+  const runs = buildActiveRuns(profile, nowMs)
+  const activeIndex = runs.findIndex((run) => nowMs >= run.startMs && nowMs < run.endMs)
 
-  // Sunday: closed until 20:05, then live through the week.
-  if (weekday === 0) {
-    const previousFridayClose = atEtTime(addDays(today, -2), 20, 0)
-    if (secondsOfDay < openSeconds) {
-      return makeStatus('US_EQUITY', 'OFF_HOURS_BAND', atEtTime(today, 20, 5), previousFridayClose, nowMs)
-    }
-    return makeStatus('US_EQUITY', 'EXTERNAL_LIVE', atEtTime(addDays(today, 5), 20, 0), previousFridayClose, nowMs)
-  }
-
-  // Monday-Thursday: live; close is the upcoming Friday 20:00 ET.
-  if (weekday >= 1 && weekday <= 4) {
-    const lastFridayClose = atEtTime(addDays(today, -(weekday + 2)), 20, 0)
-    const upcomingFridayClose = atEtTime(addDays(today, 5 - weekday), 20, 0)
-    return makeStatus('US_EQUITY', 'EXTERNAL_LIVE', upcomingFridayClose, lastFridayClose, nowMs)
-  }
-
-  // Friday: live before 20:00, then off-hours over the weekend.
-  if (weekday === 5) {
-    const todayClose = atEtTime(today, 20, 0)
-    if (secondsOfDay < closeSeconds) {
-      return makeStatus('US_EQUITY', 'EXTERNAL_LIVE', todayClose, atEtTime(addDays(today, -7), 20, 0), nowMs)
-    }
-    return makeStatus('US_EQUITY', 'OFF_HOURS_BAND', atEtTime(addDays(today, 2), 20, 5), todayClose, nowMs)
-  }
-
-  // Saturday: closed; last close was Friday 20:00, reopen Sunday 20:05.
-  return makeStatus(
-    'US_EQUITY',
-    'OFF_HOURS_BAND',
-    atEtTime(addDays(today, 1), 20, 5),
-    atEtTime(addDays(today, -1), 20, 0),
-    nowMs,
-  )
-}
-
-// ---------------------------------------------------------------------------
-// US_INDEX: Sun 18:00 ET -> Fri 17:00 ET, with a daily 17:00-18:00 ET window.
-// ---------------------------------------------------------------------------
-
-function getIndexSessionStatus(nowMs: number, parts: EtParts): SessionStatus {
-  const today: CivilDate = { year: parts.year, month: parts.month, day: parts.day }
-  const { weekday } = parts
-  const secondsOfDay = parts.hour * 3600 + parts.minute * 60 + parts.second + parts.millisecond / 1000
-  const openSeconds = 18 * 3600 // 18:00
-  const closeSeconds = 17 * 3600 // 17:00
-
-  // Sunday: closed until 18:00, then live into Monday.
-  if (weekday === 0) {
-    const fridayClose = atEtTime(addDays(today, -2), 17, 0)
-    if (secondsOfDay < openSeconds) {
-      return makeStatus('US_INDEX', 'OFF_HOURS_BAND', atEtTime(today, 18, 0), fridayClose, nowMs)
-    }
-    return makeStatus('US_INDEX', 'EXTERNAL_LIVE', atEtTime(addDays(today, 1), 17, 0), fridayClose, nowMs)
-  }
-
-  // Monday-Thursday.
-  if (weekday >= 1 && weekday <= 4) {
-    const todayClose = atEtTime(today, 17, 0)
-    const todayReopen = atEtTime(today, 18, 0)
-    const lastClose =
-      weekday === 1
-        ? atEtTime(addDays(today, -3), 17, 0) // Friday
-        : atEtTime(addDays(today, -1), 17, 0)
-
-    if (secondsOfDay < closeSeconds) {
-      return makeStatus('US_INDEX', 'EXTERNAL_LIVE', todayClose, lastClose, nowMs)
-    }
-    if (secondsOfDay < openSeconds) {
-      return makeStatus('US_INDEX', 'OFF_HOURS_BAND', todayReopen, todayClose, nowMs)
-    }
+  if (activeIndex >= 0) {
+    const active = runs[activeIndex]
+    const previous = activeIndex > 0 ? runs[activeIndex - 1] : undefined
     return makeStatus(
-      'US_INDEX',
+      profile,
       'EXTERNAL_LIVE',
-      atEtTime(addDays(today, 1), 17, 0),
-      todayClose,
+      active.endMs,
+      previous ? previous.endMs : active.startMs,
       nowMs,
+      isHoliday,
     )
   }
 
-  // Friday: live before 17:00, then closed until Sunday 18:00.
-  if (weekday === 5) {
-    const todayClose = atEtTime(today, 17, 0)
-    if (secondsOfDay < closeSeconds) {
-      return makeStatus(
-        'US_INDEX',
-        'EXTERNAL_LIVE',
-        todayClose,
-        atEtTime(addDays(today, -1), 17, 0),
-        nowMs,
-      )
-    }
-    return makeStatus('US_INDEX', 'OFF_HOURS_BAND', atEtTime(addDays(today, 2), 18, 0), todayClose, nowMs)
-  }
-
-  // Saturday: closed; last close was Friday 17:00, reopen Sunday 18:00.
-  return makeStatus(
-    'US_INDEX',
-    'OFF_HOURS_BAND',
-    atEtTime(addDays(today, 1), 18, 0),
-    atEtTime(addDays(today, -1), 17, 0),
-    nowMs,
-  )
+  const nextRun = runs.find((run) => run.startMs > nowMs)
+  const previousRun = [...runs].reverse().find((run) => run.endMs <= nowMs)
+  const targetMs = nextRun ? nextRun.startMs : nowMs
+  const lastCloseMs = previousRun ? previousRun.endMs : targetMs
+  return makeStatus(profile, 'OFF_HOURS_BAND', targetMs, lastCloseMs, nowMs, isHoliday)
 }
 
 /**
@@ -312,7 +383,5 @@ function getIndexSessionStatus(nowMs: number, parts: EtParts): SessionStatus {
 export function getSessionStatus(profile: SessionProfileInput, nowMs: number = Date.now()): SessionStatus {
   const sessionProfile: SessionProfile = typeof profile === 'string' ? profile : profile.session
   const parts = getEtParts(nowMs)
-  return sessionProfile === 'US_INDEX'
-    ? getIndexSessionStatus(nowMs, parts)
-    : getEquitySessionStatus(nowMs, parts)
+  return getProfileSessionStatus(sessionProfile, nowMs, parts)
 }

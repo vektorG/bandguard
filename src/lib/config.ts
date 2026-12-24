@@ -1,5 +1,31 @@
 export type SessionProfile = 'US_EQUITY' | 'US_INDEX'
 
+/**
+ * US equity/index full-day market holidays in America/New_York (`YYYY-MM-DD`).
+ * Both xyz session profiles treat these dates as fully closed.
+ */
+export const US_MARKET_HOLIDAYS_ET: readonly string[] = Object.freeze([
+  '2026-12-25', // Christmas Day
+  '2027-01-01', // New Year's Day
+  '2027-01-18', // MLK Jr. Day
+  '2027-02-15', // Presidents' Day
+  '2027-03-26', // Good Friday
+  '2027-05-31', // Memorial Day
+  '2027-06-18', // Juneteenth observed
+  '2027-07-05', // Independence Day observed
+  '2027-09-06', // Labor Day
+  '2027-11-25', // Thanksgiving Day
+  '2027-12-24', // Christmas observed
+])
+
+/**
+ * Optional early-close cutoffs in America/New_York (`HH:MM`) keyed by ET date.
+ * Once the cutoff passes, the external oracle is treated as closed for the day.
+ */
+export const US_MARKET_EARLY_CLOSE_ET: Readonly<Record<string, string>> = Object.freeze({
+  '2026-12-24': '17:00', // Christmas Eve extended-hours cutoff
+})
+
 export interface MarketProfile {
   /** Maximum number of oracle band resets before the external session reopens. */
   maxResets: number

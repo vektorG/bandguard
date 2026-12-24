@@ -207,7 +207,11 @@ export function Hero({
                 }`}
               >
                 <span className="hidden sm:inline">{profile.session === 'US_INDEX' ? 'US Index' : 'US Equity'} · </span>
-                {live ? `Closes in ${session.countdown}` : 'Off-Hours Band Active'}
+                {live
+                  ? `Closes in ${session.countdown}`
+                  : session.isHoliday
+                    ? 'Holiday · Off-Hours Band Active'
+                    : 'Off-Hours Band Active'}
               </span>
             </header>
 

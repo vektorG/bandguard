@@ -615,7 +615,11 @@ export function ManualWorkspace({
                     : 'border-warn/35 bg-warn/10 text-warn'
                 }`}
               >
-                {live ? 'External oracle live' : 'Off-hours band active'}
+                {live
+                  ? 'External oracle live'
+                  : anchor.session.isHoliday
+                    ? 'Holiday · Off-hours band active'
+                    : 'Off-hours band active'}
               </span>
             </div>
           </div>
